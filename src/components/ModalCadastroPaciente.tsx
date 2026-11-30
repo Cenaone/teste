@@ -17,7 +17,10 @@ import { Analisando } from '../types';
 import { 
   validarCPF, 
   formatarCPF, 
-  formatarTelefone, 
+  formatarNumeroLocal,
+  separarTelefoneComDDI,
+  montarTelefoneInternacional,
+  CODIGOS_PAIS_COMUNS,
   formatarCEP, 
   limparDigitos, 
   consultarViaCEP,
@@ -43,8 +46,18 @@ export default function ModalCadastroPaciente({
   const [nascimento, setNascimento] = useState(pacienteExistente?.nascimento ? pacienteExistente.nascimento.slice(0, 10) : '');
   const [cpf, setCpf] = useState(pacienteExistente?.cpf ? formatarCPF(pacienteExistente.cpf) : '');
 
-  const [whatsapp, setWhatsapp] = useState(pacienteExistente?.whatsapp ? formatarTelefone(pacienteExistente.whatsapp) : '');
-  const [telefone, setTelefone] = useState(pacienteExistente?.telefone ? formatarTelefone(pacienteExistente.telefone) : '');
+  const whatsappInicial = separarTelefoneComDDI(pacienteExistente?.whatsapp);
+  const telefoneInicial = separarTelefoneComDDI(pacienteExistente?.telefone);
+  const responsavelInicial = separarTelefoneComDDI(pacienteExistente?.responsavelContato);
+
+  const [whatsappDdi, setWhatsappDdi] = useState(whatsappInicial.codigoPais);
+  const [whatsapp, setWhatsapp] = useState(
+    whatsappInicial.numeroLocal ? formatarNumeroLocal(whatsappInicial.numeroLocal, whatsappInicial.codigoPais) : ''
+  );
+  const [telefoneDdi, setTelefoneDdi] = useState(telefoneInicial.codigoPais);
+  const [telefone, setTelefone] = useState(
+    telefoneInicial.numeroLocal ? formatarNumeroLocal(telefoneInicial.numeroLocal, telefoneInicial.codigoPais) : ''
+  );
   const [email, setEmail] = useState(pacienteExistente?.email || '');
 
   const [cep, setCep] = useState(pacienteExistente?.cep ? formatarCEP(pacienteExistente.cep) : '');
@@ -58,7 +71,12 @@ export default function ModalCadastroPaciente({
   const [temResponsavel, setTemResponsavel] = useState(Boolean(pacienteExistente?.temResponsavel));
   const [responsavelNome, setResponsavelNome] = useState(pacienteExistente?.responsavelNome || '');
   const [responsavelParentesco, setResponsavelParentesco] = useState(pacienteExistente?.responsavelParentesco || '');
-  const [responsavelContato, setResponsavelContato] = useState(pacienteExistente?.responsavelContato ? formatarTelefone(pacienteExistente.responsavelContato) : '');
+  const [responsavelContatoDdi, setResponsavelContatoDdi] = useState(responsavelInicial.codigoPais);
+  const [responsavelContato, setResponsavelContato] = useState(
+    responsavelInicial.numeroLocal
+      ? formatarNumeroLocal(responsavelInicial.numeroLocal, responsavelInicial.codigoPais)
+      : ''
+  );
   const [responsavelCpf, setResponsavelCpf] = useState(pacienteExistente?.responsavelCpf ? formatarCPF(pacienteExistente.responsavelCpf) : '');
 
   const [status, setStatus] = useState<Analisando['status']>(pacienteExistente?.status || 'novo');
@@ -136,8 +154,11 @@ export default function ModalCadastroPaciente({
 
       // 2. Duplicidade por Nome exato + Telefone/WhatsApp
       const outroNome = (outro.nome || '').trim().toLowerCase();
-      const outroTel = limparDigitos(outro.whatsapp || outro.telefone);
-      if (nomeLimpo && outroNome === nomeLimpo.toLowerCase() && telLimpo && outroTel === telLimpo) {
+      const outroSeparado = separarTelefoneComDDI(outro.whatsapp || outro.telefone);
+      const outroTelNormalizado = outroSeparado.numeroLocal
+        ? `${outroSeparado.codigoPais}${outroSeparado.numeroLocal}`
+        : '';
+      if (nomeLimpo && outroNome === nomeLimpo.toLowerCase() && telLimpo && outroTelNormalizado === telLimpo) {
         return `Atenção: Já existe um paciente com o mesmo nome e contato cadastrado (${outro.nome}).`;
       }
     }
@@ -161,12 +182,23 @@ export default function ModalCadastroPaciente({
       }
     }
 
-    // 2. Validação de Contato
-    const telLimpo = limparDigitos(whatsapp);
-    if (!telLimpo) {
+    // 2. Validação de Contato (+[código do país][DDD][número])
+    const ddiWhatsappLimpo = limparDigitos(whatsappDdi).slice(0, 4);
+    const telLocalLimpo = limparDigitos(whatsapp);
+    if (!ddiWhatsappLimpo) {
+      novosErros.whatsapp = 'Informe o código do país (ex: 55 para Brasil).';
+    } else if (!telLocalLimpo) {
       novosErros.whatsapp = 'Telefone ou WhatsApp é obrigatório para contato clínico.';
-    } else if (telLimpo.length < 10) {
-      novosErros.whatsapp = 'Telefone deve conter DDD + número (mínimo 10 dígitos).';
+    } else if (ddiWhatsappLimpo === '55' && telLocalLimpo.length < 10) {
+      novosErros.whatsapp = 'Para o Brasil (+55), informe DDD + número (mínimo 10 dígitos).';
+    } else if (ddiWhatsappLimpo !== '55' && telLocalLimpo.length < 7) {
+      novosErros.whatsapp = 'Informe o DDD/código de área + número completo (mínimo 7 dígitos).';
+    }
+
+    const telSecundarioLocalLimpo = limparDigitos(telefone);
+    const ddiTelefoneLimpo = limparDigitos(telefoneDdi).slice(0, 4);
+    if (telSecundarioLocalLimpo && !ddiTelefoneLimpo) {
+      novosErros.telefone = 'Informe o código do país para o telefone secundário.';
     }
 
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
@@ -188,15 +220,29 @@ export default function ModalCadastroPaciente({
       setErros(novosErros);
       // Navega automaticamente para a aba com erro para orientar o profissional
       if (novosErros.nome || novosErros.cpf) setAbaAtiva('identificacao');
-      else if (novosErros.whatsapp || novosErros.email) setAbaAtiva('contato');
+      else if (novosErros.whatsapp || novosErros.telefone || novosErros.email) setAbaAtiva('contato');
       else if (novosErros.responsavelNome || novosErros.responsavelCpf) setAbaAtiva('responsavel');
       return;
     }
 
     setErros({});
 
+    const whatsappFormatadoE164 = montarTelefoneInternacional(ddiWhatsappLimpo, telLocalLimpo);
+    const telefoneFormatadoE164 = telSecundarioLocalLimpo
+      ? montarTelefoneInternacional(ddiTelefoneLimpo || '55', telSecundarioLocalLimpo)
+      : undefined;
+    const responsavelContatoE164 =
+      temResponsavel && limparDigitos(responsavelContato)
+        ? montarTelefoneInternacional(responsavelContatoDdi || '55', responsavelContato)
+        : undefined;
+
     // 4. Detecção de Duplicidade
-    const avisoDuplicado = checarDuplicidade(cpfLimpo, nome.trim(), telLimpo, pacienteExistente?.id);
+    const avisoDuplicado = checarDuplicidade(
+      cpfLimpo,
+      nome.trim(),
+      limparDigitos(whatsappFormatadoE164),
+      pacienteExistente?.id
+    );
     if (avisoDuplicado) {
       setAlertaDuplicidade(avisoDuplicado);
       return;
@@ -209,8 +255,8 @@ export default function ModalCadastroPaciente({
       nomeSocial: nomeSocial.trim() || undefined,
       nascimento: nascimento || '',
       cpf: cpfLimpo ? formatarCPF(cpfLimpo) : undefined,
-      whatsapp: telLimpo,
-      telefone: limparDigitos(telefone) || undefined,
+      whatsapp: whatsappFormatadoE164,
+      telefone: telefoneFormatadoE164,
       email: email.trim().toLowerCase(),
       cep: limparDigitos(cep) || undefined,
       logradouro: logradouro.trim() || undefined,
@@ -223,7 +269,7 @@ export default function ModalCadastroPaciente({
       temResponsavel,
       responsavelNome: temResponsavel ? responsavelNome.trim() : undefined,
       responsavelParentesco: temResponsavel ? responsavelParentesco.trim() : undefined,
-      responsavelContato: temResponsavel ? limparDigitos(responsavelContato) : undefined,
+      responsavelContato: responsavelContatoE164,
       responsavelCpf: temResponsavel && limparDigitos(responsavelCpf) ? formatarCPF(responsavelCpf) : undefined,
       status,
       vip,
@@ -287,7 +333,7 @@ export default function ModalCadastroPaciente({
           >
             <Phone className="size-3.5" />
             <span>2. Contato</span>
-            {erros.whatsapp || erros.email ? <span className="size-2 rounded-full bg-destructive inline-block" /> : null}
+            {erros.whatsapp || erros.telefone || erros.email ? <span className="size-2 rounded-full bg-destructive inline-block" /> : null}
           </button>
 
           <button
@@ -350,6 +396,13 @@ export default function ModalCadastroPaciente({
 
         {/* Conteúdo com rolagem interna */}
         <form onSubmit={handleValidarESalvar} className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+          <datalist id="lista-ddi-paises">
+            {CODIGOS_PAIS_COMUNS.map(item => (
+              <option key={item.codigo} value={item.codigo}>
+                +{item.codigo} ({item.pais})
+              </option>
+            ))}
+          </datalist>
           
           {/* ABA 1: IDENTIFICAÇÃO */}
           {abaAtiva === 'identificacao' && (
@@ -463,38 +516,112 @@ export default function ModalCadastroPaciente({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">
-                    WhatsApp / Celular *
+                  <label className="text-xs font-semibold text-muted-foreground uppercase flex items-center justify-between gap-2">
+                    <span>WhatsApp / Celular *</span>
+                    <span className="text-[10px] font-mono text-muted-foreground normal-case">+[país][DDD][número]</span>
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={whatsapp}
-                    onChange={e => {
-                      setWhatsapp(formatarTelefone(e.target.value));
-                      if (erros.whatsapp) setErros(prev => ({ ...prev, whatsapp: '' }));
-                    }}
-                    maxLength={15}
-                    className={`w-full h-10 px-3 rounded-xl border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono ${
-                      erros.whatsapp ? 'border-destructive focus-visible:ring-destructive' : 'border-border'
-                    }`}
-                    placeholder="(11) 99999-9999"
-                  />
+                  <div className="flex items-center gap-2">
+                    <div className="relative w-24 shrink-0">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm font-bold text-muted-foreground font-mono select-none">
+                        +
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        list="lista-ddi-paises"
+                        aria-label="Código do país do WhatsApp"
+                        value={whatsappDdi}
+                        onChange={e => {
+                          const novoDdi = limparDigitos(e.target.value).slice(0, 4);
+                          setWhatsappDdi(novoDdi);
+                          setWhatsapp(prev => formatarNumeroLocal(prev, novoDdi || '55'));
+                          if (erros.whatsapp) setErros(prev => ({ ...prev, whatsapp: '' }));
+                        }}
+                        maxLength={4}
+                        className={`w-full h-10 pl-6 pr-2 rounded-xl border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono ${
+                          erros.whatsapp ? 'border-destructive focus-visible:ring-destructive' : 'border-border'
+                        }`}
+                        placeholder="55"
+                        title="Código do país (DDI)"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="tel"
+                      required
+                      aria-label="DDD e número do WhatsApp"
+                      value={whatsapp}
+                      onChange={e => {
+                        setWhatsapp(formatarNumeroLocal(e.target.value, whatsappDdi || '55'));
+                        if (erros.whatsapp) setErros(prev => ({ ...prev, whatsapp: '' }));
+                      }}
+                      maxLength={whatsappDdi === '55' ? 15 : 18}
+                      className={`flex-1 min-w-0 h-10 px-3 rounded-xl border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono ${
+                        erros.whatsapp ? 'border-destructive focus-visible:ring-destructive' : 'border-border'
+                      }`}
+                      placeholder={whatsappDdi === '55' ? '(11) 99999-9999' : 'DDD + número'}
+                    />
+                  </div>
+                  {limparDigitos(whatsapp) && (
+                    <span className="text-[11px] text-muted-foreground font-mono block">
+                      Formato internacional: <strong className="text-foreground">{montarTelefoneInternacional(whatsappDdi, whatsapp)}</strong>
+                    </span>
+                  )}
                   {erros.whatsapp && <span className="text-xs text-destructive font-medium block">{erros.whatsapp}</span>}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">
-                    Telefone Secundário (Fixo / Recado)
+                  <label className="text-xs font-semibold text-muted-foreground uppercase flex items-center justify-between gap-2">
+                    <span>Telefone Secundário (Fixo / Recado)</span>
+                    <span className="text-[10px] font-mono text-muted-foreground normal-case">+[país][DDD][número]</span>
                   </label>
-                  <input
-                    type="text"
-                    value={telefone}
-                    onChange={e => setTelefone(formatarTelefone(e.target.value))}
-                    maxLength={15}
-                    className="w-full h-10 px-3 rounded-xl border border-border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono"
-                    placeholder="(11) 3333-3333"
-                  />
+                  <div className="flex items-center gap-2">
+                    <div className="relative w-24 shrink-0">
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm font-bold text-muted-foreground font-mono select-none">
+                        +
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        list="lista-ddi-paises"
+                        aria-label="Código do país do telefone secundário"
+                        value={telefoneDdi}
+                        onChange={e => {
+                          const novoDdi = limparDigitos(e.target.value).slice(0, 4);
+                          setTelefoneDdi(novoDdi);
+                          setTelefone(prev => formatarNumeroLocal(prev, novoDdi || '55'));
+                          if (erros.telefone) setErros(prev => ({ ...prev, telefone: '' }));
+                        }}
+                        maxLength={4}
+                        className={`w-full h-10 pl-6 pr-2 rounded-xl border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono ${
+                          erros.telefone ? 'border-destructive focus-visible:ring-destructive' : 'border-border'
+                        }`}
+                        placeholder="55"
+                        title="Código do país (DDI)"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="tel"
+                      aria-label="DDD e número do telefone secundário"
+                      value={telefone}
+                      onChange={e => {
+                        setTelefone(formatarNumeroLocal(e.target.value, telefoneDdi || '55'));
+                        if (erros.telefone) setErros(prev => ({ ...prev, telefone: '' }));
+                      }}
+                      maxLength={telefoneDdi === '55' ? 15 : 18}
+                      className={`flex-1 min-w-0 h-10 px-3 rounded-xl border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono ${
+                        erros.telefone ? 'border-destructive focus-visible:ring-destructive' : 'border-border'
+                      }`}
+                      placeholder={telefoneDdi === '55' ? '(11) 3333-3333' : 'DDD + número'}
+                    />
+                  </div>
+                  {limparDigitos(telefone) && (
+                    <span className="text-[11px] text-muted-foreground font-mono block">
+                      Formato internacional: <strong className="text-foreground">{montarTelefoneInternacional(telefoneDdi, telefone)}</strong>
+                    </span>
+                  )}
+                  {erros.telefone && <span className="text-xs text-destructive font-medium block">{erros.telefone}</span>}
                 </div>
               </div>
 
@@ -717,17 +844,48 @@ export default function ModalCadastroPaciente({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="text-xs font-semibold text-muted-foreground uppercase">
-                        Telefone / WhatsApp do Responsável
+                      <label className="text-xs font-semibold text-muted-foreground uppercase flex items-center justify-between gap-2">
+                        <span>Telefone / WhatsApp do Responsável</span>
+                        <span className="text-[10px] font-mono text-muted-foreground normal-case">+[país][DDD][número]</span>
                       </label>
-                      <input
-                        type="text"
-                        value={responsavelContato}
-                        onChange={e => setResponsavelContato(formatarTelefone(e.target.value))}
-                        maxLength={15}
-                        className="w-full h-10 px-3 rounded-xl border border-border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono"
-                        placeholder="(11) 99999-9999"
-                      />
+                      <div className="flex items-center gap-2">
+                        <div className="relative w-24 shrink-0">
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-sm font-bold text-muted-foreground font-mono select-none">
+                            +
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            list="lista-ddi-paises"
+                            aria-label="Código do país do telefone do responsável"
+                            value={responsavelContatoDdi}
+                            onChange={e => {
+                              const novoDdi = limparDigitos(e.target.value).slice(0, 4);
+                              setResponsavelContatoDdi(novoDdi);
+                              setResponsavelContato(prev => formatarNumeroLocal(prev, novoDdi || '55'));
+                            }}
+                            maxLength={4}
+                            className="w-full h-10 pl-6 pr-2 rounded-xl border border-border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono"
+                            placeholder="55"
+                            title="Código do país (DDI)"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="tel"
+                          aria-label="DDD e número do telefone do responsável"
+                          value={responsavelContato}
+                          onChange={e => setResponsavelContato(formatarNumeroLocal(e.target.value, responsavelContatoDdi || '55'))}
+                          maxLength={responsavelContatoDdi === '55' ? 15 : 18}
+                          className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-border bg-background text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring font-mono"
+                          placeholder={responsavelContatoDdi === '55' ? '(11) 99999-9999' : 'DDD + número'}
+                        />
+                      </div>
+                      {limparDigitos(responsavelContato) && (
+                        <span className="text-[11px] text-muted-foreground font-mono block">
+                          Formato internacional: <strong className="text-foreground">{montarTelefoneInternacional(responsavelContatoDdi, responsavelContato)}</strong>
+                        </span>
+                      )}
                     </div>
 
                     <div className="space-y-1.5">

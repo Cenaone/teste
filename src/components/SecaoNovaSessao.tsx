@@ -29,6 +29,7 @@ import {
 import { 
   formatarData, 
   formatarMoeda, 
+  formatarTelefone,
   arredondarMoeda, 
   verificarConflitoHorario 
 } from '../utils/helpers';
@@ -482,7 +483,7 @@ export default function SecaoNovaSessao({
                 <option value="">-- Selecione obrigatoriamente o paciente --</option>
                 {analisandos.map(a => (
                   <option key={a.id} value={a.id}>
-                    {a.nome} {a.whatsapp ? `(${a.whatsapp})` : ''}
+                    {a.nome} {a.whatsapp ? `(${formatarTelefone(a.whatsapp)})` : ''}
                   </option>
                 ))}
               </select>

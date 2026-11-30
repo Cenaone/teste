@@ -183,15 +183,153 @@ export function formatarCPF(cpf: string | undefined | null): string {
   return `${limpo.slice(0, 3)}.${limpo.slice(3, 6)}.${limpo.slice(6, 9)}-${limpo.slice(9, 11)}`;
 }
 
+export const DDI_PADRAO = '55';
+
+export const CODIGOS_PAIS_COMUNS: Array<{ codigo: string; pais: string }> = [
+  { codigo: '55', pais: 'Brasil' },
+  { codigo: '351', pais: 'Portugal' },
+  { codigo: '1', pais: 'EUA / Canadá' },
+  { codigo: '44', pais: 'Reino Unido' },
+  { codigo: '34', pais: 'Espanha' },
+  { codigo: '33', pais: 'França' },
+  { codigo: '49', pais: 'Alemanha' },
+  { codigo: '39', pais: 'Itália' },
+  { codigo: '41', pais: 'Suíça' },
+  { codigo: '353', pais: 'Irlanda' },
+  { codigo: '54', pais: 'Argentina' },
+  { codigo: '598', pais: 'Uruguai' },
+  { codigo: '595', pais: 'Paraguai' },
+  { codigo: '56', pais: 'Chile' },
+  { codigo: '57', pais: 'Colômbia' },
+  { codigo: '52', pais: 'México' },
+  { codigo: '81', pais: 'Japão' },
+  { codigo: '61', pais: 'Austrália' },
+  { codigo: '244', pais: 'Angola' },
+  { codigo: '258', pais: 'Moçambique' }
+];
+
+const DDIS_ORDENADOS_POR_TAMANHO = [...CODIGOS_PAIS_COMUNS]
+  .map(item => item.codigo)
+  .sort((a, b) => b.length - a.length);
+
 /**
- * Máscara visual para Telefone / WhatsApp: (00) 00000-0000 ou (00) 0000-0000
+ * Formata apenas a parte local (DDD + número) de um telefone.
+ * Para o Brasil (+55): (00) 00000-0000 ou (00) 0000-0000.
+ * Para outros países: preserva até 14 dígitos sem truncar em 11.
+ */
+export function formatarNumeroLocal(numero: string | undefined | null, codigoPais: string = DDI_PADRAO): string {
+  const ddi = limparDigitos(codigoPais) || DDI_PADRAO;
+  if (ddi === '55') {
+    const limpo = limparDigitos(numero).slice(0, 11);
+    if (limpo.length <= 2) return limpo;
+    if (limpo.length <= 6) return `(${limpo.slice(0, 2)}) ${limpo.slice(2)}`;
+    if (limpo.length <= 10) return `(${limpo.slice(0, 2)}) ${limpo.slice(2, 6)}-${limpo.slice(6)}`;
+    return `(${limpo.slice(0, 2)}) ${limpo.slice(2, 7)}-${limpo.slice(7, 11)}`;
+  }
+
+  const limpo = limparDigitos(numero).slice(0, 14);
+  if (ddi === '1') {
+    if (limpo.length <= 3) return limpo;
+    if (limpo.length <= 6) return `(${limpo.slice(0, 3)}) ${limpo.slice(3)}`;
+    if (limpo.length <= 10) return `(${limpo.slice(0, 3)}) ${limpo.slice(3, 6)}-${limpo.slice(6)}`;
+    return limpo;
+  }
+  return limpo;
+}
+
+/**
+ * Separa um telefone salvo (com ou sem '+') em código do país (DDI) e número local (DDD + número).
+ */
+export function separarTelefoneComDDI(telefone: string | undefined | null): { codigoPais: string; numeroLocal: string } {
+  const bruto = (telefone || '').trim();
+  if (!bruto) {
+    return { codigoPais: DDI_PADRAO, numeroLocal: '' };
+  }
+
+  // Formato com separador explícito após o código do país: "+55 (11) 99999-9999" ou "+351 912345678"
+  const matchExplicito = bruto.match(/^\+\s*(\d{1,4})[\s().-]+(.+)$/);
+  if (matchExplicito) {
+    return {
+      codigoPais: matchExplicito[1],
+      numeroLocal: limparDigitos(matchExplicito[2])
+    };
+  }
+
+  const digitos = limparDigitos(bruto);
+  if (!digitos) {
+    return { codigoPais: DDI_PADRAO, numeroLocal: '' };
+  }
+
+  // Formato E.164 contínuo: "+5511999999999", "+351912345678", "+14155550199"
+  if (bruto.startsWith('+')) {
+    if (digitos.startsWith('55') && (digitos.length === 12 || digitos.length === 13)) {
+      return { codigoPais: '55', numeroLocal: digitos.slice(2) };
+    }
+    for (const ddi of DDIS_ORDENADOS_POR_TAMANHO) {
+      if (digitos.startsWith(ddi) && digitos.length - ddi.length >= 7) {
+        return { codigoPais: ddi, numeroLocal: digitos.slice(ddi.length) };
+      }
+    }
+    if (digitos.length > 11) {
+      const tamDdi = Math.min(4, digitos.length - 10);
+      return { codigoPais: digitos.slice(0, tamDdi), numeroLocal: digitos.slice(tamDdi) };
+    }
+    return { codigoPais: DDI_PADRAO, numeroLocal: digitos };
+  }
+
+  // Legado sem '+' mas já incluindo 55 na frente (12 ou 13 dígitos)
+  if (digitos.startsWith('55') && (digitos.length === 12 || digitos.length === 13)) {
+    return { codigoPais: '55', numeroLocal: digitos.slice(2) };
+  }
+
+  // Legado nacional (até 11 dígitos): assume Brasil (+55)
+  if (digitos.length <= 11) {
+    return { codigoPais: DDI_PADRAO, numeroLocal: digitos };
+  }
+
+  // Número longo sem '+': tenta detectar DDI conhecido
+  for (const ddi of DDIS_ORDENADOS_POR_TAMANHO) {
+    if (digitos.startsWith(ddi) && digitos.length - ddi.length >= 7) {
+      return { codigoPais: ddi, numeroLocal: digitos.slice(ddi.length) };
+    }
+  }
+
+  return { codigoPais: DDI_PADRAO, numeroLocal: digitos };
+}
+
+/**
+ * Monta o telefone padronizado no formato +[código do país][DDD][número] (E.164).
+ */
+export function montarTelefoneInternacional(
+  codigoPais: string | undefined | null,
+  numeroLocal: string | undefined | null
+): string {
+  const local = limparDigitos(numeroLocal);
+  if (!local) return '';
+  const ddi = limparDigitos(codigoPais).slice(0, 4) || DDI_PADRAO;
+  return `+${ddi}${local}`;
+}
+
+/**
+ * Máscara visual para Telefone / WhatsApp.
+ * Suporta números com código do país (+55 (11) 99999-9999, +351 912345678) e números locais legados ((11) 99999-9999).
  */
 export function formatarTelefone(telefone: string | undefined | null): string {
-  const limpo = limparDigitos(telefone).slice(0, 11);
-  if (limpo.length <= 2) return limpo;
-  if (limpo.length <= 6) return `(${limpo.slice(0, 2)}) ${limpo.slice(2)}`;
-  if (limpo.length <= 10) return `(${limpo.slice(0, 2)}) ${limpo.slice(2, 6)}-${limpo.slice(6)}`;
-  return `(${limpo.slice(0, 2)}) ${limpo.slice(2, 7)}-${limpo.slice(7, 11)}`;
+  const bruto = (telefone || '').trim();
+  if (!bruto) return '';
+
+  const digitos = limparDigitos(bruto);
+  if (!digitos) return '';
+
+  const possuiCodigoPais = bruto.startsWith('+') || digitos.length > 11;
+  if (possuiCodigoPais) {
+    const { codigoPais, numeroLocal } = separarTelefoneComDDI(bruto);
+    if (!numeroLocal) return `+${codigoPais}`;
+    const localFormatado = formatarNumeroLocal(numeroLocal, codigoPais);
+    return `+${codigoPais} ${localFormatado}`;
+  }
+
+  return formatarNumeroLocal(digitos, DDI_PADRAO);
 }
 
 /**
@@ -433,7 +571,8 @@ export function calcularMetricasFinanceiras(
 }
 
 export function abrirWhatsApp(telefone: string, mensagem: string): void {
-  const numeroLimpo = limparDigitos(telefone);
+  const { codigoPais, numeroLocal } = separarTelefoneComDDI(telefone);
+  const numeroLimpo = numeroLocal ? `${codigoPais}${numeroLocal}` : limparDigitos(telefone);
   const textoCodificado = encodeURIComponent(mensagem);
   const url = `https://wa.me/${numeroLimpo}?text=${textoCodificado}`;
   window.open(url, '_blank', 'noopener,noreferrer');

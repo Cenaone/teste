@@ -779,9 +779,11 @@ export default function App() {
       if (filtroCasoPrioritario && !a.vip) return false;
       if (analisandoFiltro) {
         const busca = analisandoFiltro.toLowerCase();
+        const buscaDigitos = busca.replace(/\D/g, '');
         return (
           a.nome.toLowerCase().includes(busca) ||
-          a.whatsapp.includes(busca) ||
+          a.whatsapp.toLowerCase().includes(busca) ||
+          (buscaDigitos.length > 0 && a.whatsapp.replace(/\D/g, '').includes(buscaDigitos)) ||
           a.tags.some(t => t.toLowerCase().includes(busca))
         );
       }
@@ -2008,7 +2010,7 @@ export default function App() {
                                   <h4 className="font-semibold text-sm text-foreground leading-tight truncate">
                                     {a.nome}
                                   </h4>
-                                  <p className="text-xs text-muted-foreground mt-0.5 truncate">{a.whatsapp || 'Sem telefone'}</p>
+                                  <p className="text-xs text-muted-foreground mt-0.5 truncate">{a.whatsapp ? formatarTelefone(a.whatsapp) : 'Sem telefone'}</p>
                                 </div>
                                 {a.vip && (
                                   <span className="text-[9px] uppercase font-bold tracking-wider text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/20 shrink-0">
@@ -2353,7 +2355,7 @@ export default function App() {
                                 </div>
                               </td>
                               <td className="px-4 py-3 font-semibold text-foreground whitespace-nowrap">{item.analisando.nome}</td>
-                              <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">{item.analisando.whatsapp || '—'}</td>
+                              <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">{item.analisando.whatsapp ? formatarTelefone(item.analisando.whatsapp) : '—'}</td>
                               <td className="px-4 py-3 whitespace-nowrap">{item.modalidade?.nome || '—'}</td>
                               <td className="px-4 py-3">
                                 {item.diasAtraso > 0 ? (
