@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { createClient } from '@supabase/supabase-js';
 
 export const maxDuration = 60;
@@ -67,20 +67,43 @@ export function criarHandler(deps: Dependencies) {
         return responder(200, { ok: true, transcricao: textoOrganizado });
       }
 
-      const audio = body?.audioBase64;
-      const mime = typeof body?.mimeType === 'string' ? body.mimeType.split(';')[0].toLowerCase() : '';
+      const rawAudio = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+      const audio = rawAudio.startsWith('data:') && rawAudio.includes(',')
+        ? rawAudio.slice(rawAudio.indexOf(',') + 1).replace(/\s+/g, '')
+        : rawAudio.replace(/\s+/g, '');
+      const mime = typeof body?.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
       const formatos: Record<string, string> = {
-        'audio/webm': 'audio/webm', 'audio/ogg': 'audio/ogg', 'audio/mp4': 'audio/mp4',
-        'audio/m4a': 'audio/mp4', 'audio/x-m4a': 'audio/mp4', 'audio/mpeg': 'audio/mp3',
-        'audio/mp3': 'audio/mp3', 'audio/wav': 'audio/wav', 'audio/x-wav': 'audio/wav',
-        'audio/aac': 'audio/aac', 'audio/flac': 'audio/flac'
+        'audio/webm': 'audio/webm',
+        'video/webm': 'audio/webm',
+        'audio/ogg': 'audio/ogg',
+        'application/ogg': 'audio/ogg',
+        'audio/opus': 'audio/ogg',
+        'audio/mp4': 'audio/mp4',
+        'video/mp4': 'audio/mp4',
+        'audio/mp4a-latm': 'audio/mp4',
+        'audio/m4a': 'audio/mp4',
+        'audio/x-m4a': 'audio/mp4',
+        'audio/mpeg': 'audio/mp3',
+        'audio/x-mpeg': 'audio/mp3',
+        'audio/mpga': 'audio/mp3',
+        'audio/mp3': 'audio/mp3',
+        'audio/wav': 'audio/wav',
+        'audio/x-wav': 'audio/wav',
+        'audio/wave': 'audio/wav',
+        'audio/vnd.wave': 'audio/wav',
+        'audio/aac': 'audio/aac',
+        'audio/x-aac': 'audio/aac',
+        'audio/flac': 'audio/flac',
+        'audio/x-flac': 'audio/flac',
+        'audio/3gpp': 'audio/mp4',
+        'audio/amr': 'audio/mp4'
       };
 
       if (!formatos[mime]) {
         return responder(400, { ok: false, erro: 'Formato de áudio não suportado.' }, 'FORMATO_INVALIDO');
       }
 
-      if (typeof audio !== 'string' || !audio || audio.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(audio)) {
+      if (!audio || audio.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(audio)) {
         return responder(400, { ok: false, erro: 'Áudio inválido ou vazio.' }, 'BASE64_INVALIDO');
       }
 
@@ -152,15 +175,6 @@ const handler = criarHandler({
   async transcrever(audio, mime) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw new Error('CONFIGURACAO_AUSENTE');
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        timeout: 25000,
-        headers: {
-          'User-Agent': 'aistudio-build',
-        }
-      }
-    });
 
     // Modelos ativos oficiais ordenados por adequação para transcrição de áudio pré-gravado
     const modelos = [...new Set([
@@ -170,22 +184,55 @@ const handler = criarHandler({
       'gemini-3.1-flash-lite'
     ].filter(Boolean) as string[])];
 
+    const inicioHandler = Date.now();
+    const ORCAMENTO_TOTAL_MS = 52000;
     let ultimoErro: any = null;
-    for (const modelo of modelos) {
+
+    for (let idx = 0; idx < modelos.length; idx++) {
+      const modelo = modelos[idx];
+      const restanteMs = ORCAMENTO_TOTAL_MS - (Date.now() - inicioHandler);
+      if (restanteMs < 5000) break;
+
+      const timeoutTentativa = idx === 0
+        ? Math.min(35000, restanteMs)
+        : Math.min(20000, restanteMs);
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          timeout: timeoutTentativa,
+          headers: {
+            'User-Agent': 'aistudio-build',
+          }
+        }
+      });
+
+      const config =
+        modelo === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : modelo === 'gemini-3.1-flash-lite'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+          : undefined;
+
       try {
         const result = await ai.models.generateContent({
           model: modelo,
-          contents: { parts: [
-            { inlineData: { data: audio, mimeType: mime } },
-            { text: 'Transcreva fielmente o diálogo deste áudio em português do Brasil, com pontuação e parágrafos. Não invente falas, não faça análises e retorne somente a transcrição. Se não houver fala compreensível, retorne texto vazio.' }
-          ] }
+          contents: {
+            parts: [
+              { inlineData: { data: audio, mimeType: mime } },
+              {
+                text: 'Transcreva fielmente o diálogo deste áudio em português do Brasil, com pontuação e parágrafos. Não invente falas, não faça análises e retorne somente a transcrição. Se não houver fala compreensível, retorne texto vazio.'
+              }
+            ]
+          },
+          ...(config ? { config } : {})
         });
         return (result.text || '').trim();
       } catch (err: any) {
         ultimoErro = err;
         const code = Number(err?.status || err?.code || err?.error?.code);
         const msg = String(err?.message || '');
-        console.warn(`[transcricao_api] Modelo ${modelo} falhou (status ${code}):`, msg || err);
+        console.warn(`[transcricao_api] Modelo ${modelo} falhou (status ${code || 'n/a'}):`, msg || err);
         // Se a chave for recusada ou inválida, não adianta tentar outros modelos
         if (code === 401 || code === 403 || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
           throw err;
@@ -201,23 +248,36 @@ const handler = criarHandler({
   async pontuarTexto(textoBruto) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw new Error('CONFIGURACAO_AUSENTE');
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        timeout: 25000,
-        headers: {
-          'User-Agent': 'aistudio-build',
-        }
-      }
-    });
 
     const modelos = ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
+    const inicioHandler = Date.now();
+    const ORCAMENTO_TOTAL_MS = 50000;
     let ultimoErro: any = null;
+
     for (const modelo of modelos) {
+      const restanteMs = ORCAMENTO_TOTAL_MS - (Date.now() - inicioHandler);
+      if (restanteMs < 5000) break;
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          timeout: Math.min(28000, restanteMs),
+          headers: {
+            'User-Agent': 'aistudio-build',
+          }
+        }
+      });
+
+      const config =
+        modelo === 'gemini-3.1-flash-lite'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+          : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+
       try {
         const result = await ai.models.generateContent({
           model: modelo,
-          contents: `Você é um revisor de transcrição clínica em português do Brasil. O texto abaixo foi transcrito automaticamente sem pontuação. Apenas adicione pontuação, letras maiúsculas, acentuação corrigida quando óbvia e quebras de parágrafo naturais, SEM inventar palavras, SEM resumir e SEM fazer análises clínicas. Retorne somente o texto revisado:\n\n${textoBruto}`
+          contents: `Você é um revisor de transcrição clínica em português do Brasil. O texto abaixo foi transcrito automaticamente sem pontuação. Apenas adicione pontuação, letras maiúsculas, acentuação corrigida quando óbvia e quebras de parágrafo naturais, SEM inventar palavras, SEM resumir e SEM fazer análises clínicas. Retorne somente o texto revisado:\n\n${textoBruto}`,
+          config
         });
         return (result.text || '').trim();
       } catch (err: any) {

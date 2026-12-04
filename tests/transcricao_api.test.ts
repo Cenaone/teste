@@ -117,3 +117,53 @@ test('modelo local Vosk PT-BR e ponto de restauração do modelo antigo estão p
   assert.equal(fs.existsSync(new URL('../backups/ponto-restauracao-modelo-antigo/RESTAURAR.md', import.meta.url)), true);
 });
 
+test('aceita variantes reais de MIME (opus, wave, video/webm, m4a) e remove prefixo data URI', async () => {
+  const casos: Array<[string, string]> = [
+    ['audio/opus', 'audio/ogg'],
+    ['video/webm;codecs=opus', 'audio/webm'],
+    ['audio/wave', 'audio/wav'],
+    ['audio/x-m4a', 'audio/mp4']
+  ];
+  for (const [mimeEntrada, mimeEsperado] of casos) {
+    let status = 0;
+    let resposta: any;
+    let mimeRecebido = '';
+    const handler = criarHandler({
+      autenticar: async () => true,
+      transcrever: async (_audio, mime) => {
+        mimeRecebido = mime;
+        return 'Áudio transcrito.';
+      }
+    });
+    const req = {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok' },
+      body: { audioBase64: `data:${mimeEntrada};base64,YXVkaW8=`, mimeType: mimeEntrada }
+    };
+    const res = {
+      setHeader() {},
+      set statusCode(v: number) { status = v; },
+      end(s: string) { resposta = JSON.parse(s); }
+    };
+    await handler(req as any, res as any);
+    assert.equal(status, 200);
+    assert.equal(resposta.ok, true);
+    assert.equal(mimeRecebido, mimeEsperado);
+  }
+});
+
+test('GravadorSessao usa trechos de 60s, renovação de token, retentativa automática e tolerância a trechos silenciosos', async () => {
+  const fs = await import('node:fs');
+  const gravador = fs.readFileSync(new URL('../src/components/GravadorSessao.tsx', import.meta.url), 'utf8');
+  const api = fs.readFileSync(new URL('../api/transcrever-audio.ts', import.meta.url), 'utf8');
+
+  assert.match(gravador, /segmentarAudioEmTrechos\(blob,\s*60\)/);
+  assert.match(gravador, /obterTokenSessaoValido/);
+  assert.match(gravador, /refreshSession/);
+  assert.match(gravador, /response\.status === 422 && totalTrechos > 1/);
+  assert.match(gravador, /inferirMimeAudio/);
+  assert.match(api, /ThinkingLevel\.LOW/);
+  assert.match(api, /ORCAMENTO_TOTAL_MS/);
+});
+
+

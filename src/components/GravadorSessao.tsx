@@ -88,6 +88,7 @@ export default function GravadorSessao({
   const textoFinalAcumuladoRef = useRef('');
   const trechosArmazenadosRef = useRef<Blob[]>([]);
   const trechosResultadosRef = useRef<Record<number, string>>({});
+  const trechosConcluidosRef = useRef<Set<number>>(new Set());
   const tentativaMicRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const voskSessaoRef = useRef<SessaoAoVivoVosk | null>(null);
@@ -328,11 +329,60 @@ export default function GravadorSessao({
     });
   };
 
+  const inferirMimeAudio = (blob: Blob): string => {
+    const tipoBruto = (blob.type || '').split(';')[0].trim().toLowerCase();
+    if (tipoBruto && tipoBruto !== 'application/octet-stream') {
+      return tipoBruto;
+    }
+    const nome = ((blob as File)?.name || '').toLowerCase();
+    if (nome.endsWith('.mp3')) return 'audio/mp3';
+    if (nome.endsWith('.m4a') || nome.endsWith('.mp4')) return 'audio/mp4';
+    if (nome.endsWith('.wav')) return 'audio/wav';
+    if (nome.endsWith('.ogg') || nome.endsWith('.opus')) return 'audio/ogg';
+    if (nome.endsWith('.aac')) return 'audio/aac';
+    if (nome.endsWith('.flac')) return 'audio/flac';
+    if (nome.endsWith('.webm')) return 'audio/webm';
+    return 'audio/webm';
+  };
+
+  const obterTokenSessaoValido = async (forcarRefresh: boolean = false): Promise<string> => {
+    const supabase = getSupabase();
+    if (forcarRefresh) {
+      const { data: refreshed, error: errRefresh } = await supabase.auth.refreshSession();
+      if (!errRefresh && refreshed.session?.access_token) {
+        return refreshed.session.access_token;
+      }
+      throw new Error('Sessão expirada ou não autenticada. Entre novamente para transcrever o áudio.');
+    }
+
+    const { data: sessao, error: erroSessao } = await supabase.auth.getSession();
+    const sessionAtual = sessao?.session;
+    if (erroSessao || !sessionAtual?.access_token) {
+      const { data: refreshed } = await supabase.auth.refreshSession();
+      if (refreshed.session?.access_token) {
+        return refreshed.session.access_token;
+      }
+      throw new Error('Sessão expirada ou não autenticada. Entre novamente para transcrever o áudio.');
+    }
+
+    const agoraSeg = Math.floor(Date.now() / 1000);
+    if (sessionAtual.expires_at && sessionAtual.expires_at - agoraSeg < 120) {
+      const { data: refreshed } = await supabase.auth.refreshSession();
+      if (refreshed.session?.access_token) {
+        return refreshed.session.access_token;
+      }
+    }
+
+    return sessionAtual.access_token;
+  };
+
+  const aguardarMs = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
   /**
    * Extrai um segmento do AudioBuffer e serializa em um Blob de formato WAV padrão 16-bit PCM mono (16kHz).
-   * Garante que cada trecho seja um arquivo de áudio autônomo, válido e decodificável pelo Gemini e reprodutores.
+   * Também calcula a energia RMS para detectar trechos completamente silenciosos em gravações longas.
    */
-  const extrairTrechoWav = (audioBuffer: AudioBuffer, startSec: number, endSec: number): Blob => {
+  const extrairTrechoWav = (audioBuffer: AudioBuffer, startSec: number, endSec: number): { blob: Blob; silencioso: boolean } => {
     const targetSampleRate = 16000; // Taxa de amostragem padrão para IA e fala clínica
     const startSample = Math.floor(startSec * audioBuffer.sampleRate);
     const endSample = Math.min(Math.floor(endSec * audioBuffer.sampleRate), audioBuffer.length);
@@ -388,26 +438,27 @@ export default function GravadorSessao({
     view.setUint32(40, dataByteLength, true); // data size
 
     let offset = 44;
+    let somaQuadrados = 0;
     for (let i = 0; i < numSamples; i++) {
       const s = Math.max(-1, Math.min(1, finalSamples[i]));
+      somaQuadrados += s * s;
       const intSample = s < 0 ? s * 0x8000 : s * 0x7FFF;
       view.setInt16(offset, intSample, true);
       offset += 2;
     }
 
-    return new Blob([buffer], { type: 'audio/wav' });
+    const rms = numSamples > 0 ? Math.sqrt(somaQuadrados / numSamples) : 0;
+    return {
+      blob: new Blob([buffer], { type: 'audio/wav' }),
+      silencioso: rms < 0.0005
+    };
   };
 
   /**
-   * Segmenta áudios longos (de até 45 minutos) em trechos válidos de 90 segundos (~2.75 MB por trecho).
-   * Não corta bytes brutos de WebM/MP4: decodifica e sintetiza arquivos WAV decodificáveis individualmente.
+   * Segmenta áudios longos em trechos leves de 60 segundos (~1.83 MB WAV / ~2.44 MB base64),
+   * garantindo margem ampla abaixo dos limites do servidor e respostas muito mais rápidas na IA.
    */
-  const segmentarAudioEmTrechos = async (blob: Blob, segundosPorTrecho: number = 90): Promise<Blob[]> => {
-    // Se o áudio já for WAV e menor que 2.5 MB, pode ser enviado diretamente
-    if (blob.type === 'audio/wav' && blob.size <= 2.5 * 1024 * 1024) {
-      return [blob];
-    }
-
+  const segmentarAudioEmTrechos = async (blob: Blob, segundosPorTrecho: number = 60): Promise<Blob[]> => {
     const AudioCtxClass = typeof window !== 'undefined' ? (window.AudioContext || (window as any).webkitAudioContext) : null;
     if (!AudioCtxClass) {
       return [blob];
@@ -419,22 +470,25 @@ export default function GravadorSessao({
       const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
       const totalSegundos = audioBuffer.duration;
 
-      // Se o áudio for menor ou igual à duração de um trecho, converte para WAV único 16kHz com cabeçalho RIFF perfeito
       if (totalSegundos <= segundosPorTrecho) {
-        const trechoUnicoWav = extrairTrechoWav(audioBuffer, 0, totalSegundos);
-        return [trechoUnicoWav];
+        const trechoUnico = extrairTrechoWav(audioBuffer, 0, totalSegundos);
+        return [trechoUnico.blob];
       }
 
       const trechos: Blob[] = [];
       let inicioSec = 0;
       while (inicioSec < totalSegundos) {
         const fimSec = Math.min(inicioSec + segundosPorTrecho, totalSegundos);
-        const trechoWav = extrairTrechoWav(audioBuffer, inicioSec, fimSec);
-        trechos.push(trechoWav);
+        const { blob: trechoWav, silencioso } = extrairTrechoWav(audioBuffer, inicioSec, fimSec);
+        if (!silencioso) {
+          trechos.push(trechoWav);
+        }
         inicioSec = fimSec;
       }
 
-      return trechos.length > 0 ? trechos : [blob];
+      if (trechos.length > 0) return trechos;
+      // Se todos os trechos pareceram silenciosos, envia ao menos o primeiro para validação real
+      return [extrairTrechoWav(audioBuffer, 0, Math.min(totalSegundos, segundosPorTrecho)).blob];
     } catch (err) {
       console.warn('[Processamento Web Audio para WAV falhou, fallback para blob original]:', err);
       return [blob];
@@ -443,7 +497,7 @@ export default function GravadorSessao({
     }
   };
 
-  // Processa áudio no servidor em trechos sequenciais com recuperação incremental
+  // Processa áudio no servidor em trechos sequenciais com renovação de sessão, retentativa automática e tolerância a silêncio
   const processarTranscricaoServidor = async (blob: Blob, urlFornecida?: string, retomar: boolean = false) => {
     const finalUrl = urlFornecida || audioUrl || URL.createObjectURL(blob);
     if (!audioUrl && finalUrl) {
@@ -457,68 +511,127 @@ export default function GravadorSessao({
     setErroMensagem(null);
 
     try {
-      // 1. Obtém sessão Supabase válida
-      const supabase = getSupabase();
-      const { data: sessao, error: erroSessao } = await supabase.auth.getSession();
-      if (erroSessao || !sessao.session?.access_token) {
-        throw new Error('Sessão expirada ou não autenticada. Entre novamente para transcrever o áudio.');
-      }
-      const token = sessao.session.access_token;
+      // 1. Obtém token de sessão válido (renovando automaticamente se expirado ou perto de vencer)
+      let token = await obterTokenSessaoValido(false);
 
-      // 2. Prepara os trechos caso não esteja retomando
+      // 2. Prepara os trechos de 60s caso não esteja retomando
       if (!retomar || trechosArmazenadosRef.current.length === 0) {
         setProgressoTrechos({ atual: 1, total: 1 });
-        const trechos = await segmentarAudioEmTrechos(blob, 90);
+        const trechos = await segmentarAudioEmTrechos(blob, 60);
         trechosArmazenadosRef.current = trechos;
         trechosResultadosRef.current = {};
+        trechosConcluidosRef.current = new Set();
       }
 
       const trechos = trechosArmazenadosRef.current;
       const totalTrechos = trechos.length;
 
-      // 3. Processa cada trecho sequencialmente
+      // 3. Processa cada trecho sequencialmente com retentativas para falhas transitórias
       for (let i = 0; i < totalTrechos; i++) {
-        // Pula trechos já transcritos anteriormente com sucesso
-        if (trechosResultadosRef.current[i]) continue;
+        if (trechosConcluidosRef.current.has(i)) continue;
 
         setProgressoTrechos({ atual: i + 1, total: totalTrechos });
 
         const trechoAtual = trechos[i];
         if (trechoAtual.size > 3 * 1024 * 1024) {
-          throw new Error(`O trecho ${i + 1} de ${totalTrechos} excede o limite de 3 MB permitido.`);
-        }
-
-        const base64 = await blobToBase64(trechoAtual);
-        const mime = trechoAtual.type || 'audio/wav';
-
-        const response = await fetch('/api/transcrever-audio', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
-          },
-          body: JSON.stringify({
-            audioBase64: base64,
-            mimeType: mime
-          })
-        });
-
-        if (!response.headers.get('content-type')?.includes('application/json')) {
           throw new Error(
-            response.status === 413
-              ? `O trecho ${i + 1} excede o limite de upload do servidor.`
-              : `A rota de transcrição retornou erro HTTP ${response.status}. Verifique a conexão ou tente novamente.`
+            `O arquivo de áudio (${(trechoAtual.size / (1024 * 1024)).toFixed(1)} MB) não pôde ser dividido pelo navegador e excede o limite de 3 MB por envio. Converta para .mp3/.wav ou use a Transcrição Offline (Local).`
           );
         }
 
-        const data = await response.json();
-        if (!response.ok || !data.ok) {
-          const motivo = data?.erro || `Erro HTTP ${response.status}`;
-          throw new Error(`Falha no trecho ${i + 1} de ${totalTrechos}: ${motivo}`);
+        const base64 = await blobToBase64(trechoAtual);
+        const mime = inferirMimeAudio(trechoAtual);
+
+        let trechoSucesso = false;
+        let erroFinalTrecho: Error | null = null;
+        const maxTentativas = 3;
+
+        for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
+          try {
+            const response = await fetch('/api/transcrever-audio', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+              },
+              body: JSON.stringify({
+                audioBase64: base64,
+                mimeType: mime
+              })
+            });
+
+            // Token expirou durante a sessão: renova automaticamente e tenta novamente sem interromper o usuário
+            if (response.status === 401 && tentativa < maxTentativas) {
+              token = await obterTokenSessaoValido(true);
+              continue;
+            }
+
+            const isJson = response.headers.get('content-type')?.includes('application/json');
+            if (!isJson) {
+              const msgHttp = response.status === 413
+                ? `O trecho ${i + 1} excede o limite de upload do servidor.`
+                : response.status === 504
+                ? `Tempo limite excedido no trecho ${i + 1}.`
+                : `A rota de transcrição retornou erro HTTP ${response.status}.`;
+              if ([502, 503, 504].includes(response.status) && tentativa < maxTentativas) {
+                await aguardarMs(tentativa * 1800);
+                continue;
+              }
+              throw new Error(msgHttp);
+            }
+
+            const data = await response.json();
+
+            // Em gravações com múltiplos trechos, um trecho silencioso (422) não deve cancelar toda a sessão
+            if (response.status === 422 && totalTrechos > 1) {
+              trechosResultadosRef.current[i] = '';
+              trechosConcluidosRef.current.add(i);
+              trechoSucesso = true;
+              break;
+            }
+
+            if (!response.ok || !data.ok) {
+              const motivo = data?.erro || `Erro HTTP ${response.status}`;
+              const transitorio = [429, 502, 503, 504].includes(response.status);
+              if (transitorio && tentativa < maxTentativas) {
+                await aguardarMs(tentativa === 1 ? 1500 : 3500);
+                continue;
+              }
+              throw new Error(totalTrechos > 1 ? `Falha no trecho ${i + 1} de ${totalTrechos}: ${motivo}` : motivo);
+            }
+
+            const textoTrecho = (data.transcricao || '').trim();
+            trechosResultadosRef.current[i] = textoTrecho;
+            trechosConcluidosRef.current.add(i);
+            trechoSucesso = true;
+
+            // Atualiza progressivamente a caixa de texto para o usuário acompanhar em tempo real e nunca perder progresso
+            const parcialAcumulado = trechos
+              .map((_, idx) => trechosResultadosRef.current[idx] || '')
+              .filter(Boolean)
+              .join('\n\n')
+              .trim();
+            if (parcialAcumulado) {
+              setTranscricaoTexto(parcialAcumulado);
+              transcricaoTextoRef.current = parcialAcumulado;
+            }
+            break;
+          } catch (errTentativa: any) {
+            erroFinalTrecho = errTentativa instanceof Error ? errTentativa : new Error(String(errTentativa));
+            const erroRede = errTentativa?.name === 'TypeError' || /failed to fetch|network/i.test(erroFinalTrecho.message);
+            if (erroRede && tentativa < maxTentativas) {
+              await aguardarMs(tentativa * 1800);
+              continue;
+            }
+            if (tentativa >= maxTentativas || !erroRede) {
+              break;
+            }
+          }
         }
 
-        const textoTrecho = (data.transcricao || '').trim();
-        trechosResultadosRef.current[i] = textoTrecho;
+        if (!trechoSucesso && erroFinalTrecho) {
+          throw erroFinalTrecho;
+        }
       }
 
       // 4. Consolida todos os trechos em ordem cronológica estrita
@@ -529,7 +642,7 @@ export default function GravadorSessao({
         .trim();
 
       if (!textoConsolidado) {
-        throw new Error('Não foi obtida transcrição com falas compreensíveis.');
+        throw new Error('Não foi obtida transcrição com falas compreensíveis neste áudio.');
       }
 
       setTranscricaoTexto(textoConsolidado);
@@ -629,23 +742,34 @@ export default function GravadorSessao({
     setErroMensagem(null);
 
     try {
-      const supabase = getSupabase();
-      const { data: sessao, error: erroSessao } = await supabase.auth.getSession();
-      if (erroSessao || !sessao.session?.access_token) {
-        throw new Error('Sessão expirada ou não autenticada. Entre novamente para organizar o texto.');
-      }
+      let token = await obterTokenSessaoValido(false);
 
-      const response = await fetch('/api/transcrever-audio', {
+      let response = await fetch('/api/transcrever-audio', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${sessao.session.access_token}`
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
           acao: 'pontuar_texto',
           texto: textoAtualCaixa
         })
       });
+
+      if (response.status === 401) {
+        token = await obterTokenSessaoValido(true);
+        response = await fetch('/api/transcrever-audio', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            acao: 'pontuar_texto',
+            texto: textoAtualCaixa
+          })
+        });
+      }
 
       const data = await response.json();
       if (!response.ok || !data.ok || !data.transcricao) {
@@ -1167,6 +1291,7 @@ export default function GravadorSessao({
     audioChunksRef.current = [];
     trechosArmazenadosRef.current = [];
     trechosResultadosRef.current = {};
+    trechosConcluidosRef.current = new Set();
     voskTextoAoVivoRef.current = '';
     setTranscricaoTexto('');
     transcricaoTextoRef.current = '';
@@ -1369,14 +1494,24 @@ export default function GravadorSessao({
 
       {/* Aviso de áudio pronto aguardando comando manual quando não foi acionada a IA */}
       {estado === 'concluido' && audioBlob && origemTranscricao !== 'ia_gemini' && origemTranscricao !== 'local_vosk' && (
-        <div className="p-3 rounded-xl bg-primary/5 border border-primary/20 text-xs text-foreground flex items-start gap-2">
-          <Info className="size-4 text-primary shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <span className="font-bold block">Áudio pronto! Nenhuma transcrição por IA foi executada automaticamente.</span>
-            <p className="text-[11px] text-muted-foreground">
-              Clique em <strong>Retranscrever Offline (Local)</strong> ou em <strong>Processar em Nuvem (IA)</strong> abaixo apenas se desejar transcrever este áudio.
-            </p>
+        <div className="p-3 rounded-xl bg-primary/5 border border-primary/20 text-xs text-foreground flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2">
+            <Info className="size-4 text-primary shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <span className="font-bold block">Áudio pronto! Nenhuma transcrição por IA foi executada automaticamente.</span>
+              <p className="text-[11px] text-muted-foreground">
+                Clique ao lado ou nos botões abaixo somente se desejar transcrever este áudio.
+              </p>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => processarTranscricaoServidor(audioBlob, undefined, false)}
+            className="px-3.5 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-sm hover:opacity-90 flex items-center gap-1.5 shrink-0 cursor-pointer self-start sm:self-center"
+          >
+            <Sparkles className="size-3.5" />
+            <span>Transcrever com IA</span>
+          </button>
         </div>
       )}
 
@@ -1429,14 +1564,14 @@ export default function GravadorSessao({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-amber-500/20">
-            {audioBlob && trechosArmazenadosRef.current.length > 1 && Object.keys(trechosResultadosRef.current).length > 0 && Object.keys(trechosResultadosRef.current).length < trechosArmazenadosRef.current.length && (
+            {audioBlob && trechosArmazenadosRef.current.length > 1 && trechosConcluidosRef.current.size > 0 && trechosConcluidosRef.current.size < trechosArmazenadosRef.current.length && (
               <button
                 type="button"
                 onClick={() => processarTranscricaoServidor(audioBlob, undefined, true)}
                 className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-sm hover:opacity-90 flex items-center gap-1.5 cursor-pointer"
               >
                 <Sparkles className="size-3.5" />
-                <span>Continuar do Trecho {Object.keys(trechosResultadosRef.current).length + 1} de {trechosArmazenadosRef.current.length}</span>
+                <span>Continuar do Trecho {trechosConcluidosRef.current.size + 1} de {trechosArmazenadosRef.current.length}</span>
               </button>
             )}
 
