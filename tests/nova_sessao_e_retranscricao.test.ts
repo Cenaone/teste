@@ -100,3 +100,44 @@ test('áudio da sessão é persistido em audioStorage e reproduzido via PlayerAu
   assert.match(prontuario, /carregarAudioSessaoLocal/);
   assert.match(prontuario, /<PlayerAudioProntuario/);
 });
+
+test('GravadorSessao detecta tablet/celular sem getDisplayMedia, inicia no modo microfone e evita mensagens contraditórias', async () => {
+  const { suportaCapturaTelaTeleconsulta } = await import('../src/components/GravadorSessao');
+
+  // Chrome em tablet Android (sem getDisplayMedia)
+  assert.equal(
+    suportaCapturaTelaTeleconsulta({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      mediaDevices: { getUserMedia: async () => ({}) }
+    }),
+    false
+  );
+
+  // iPadOS Safari/Chrome com MacIntel + touch points
+  assert.equal(
+    suportaCapturaTelaTeleconsulta({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+      mediaDevices: { getUserMedia: async () => ({}), getDisplayMedia: async () => ({}) }
+    }),
+    false
+  );
+
+  // Chrome em computador desktop com getDisplayMedia
+  assert.equal(
+    suportaCapturaTelaTeleconsulta({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      platform: 'Win32',
+      maxTouchPoints: 0,
+      mediaDevices: { getUserMedia: async () => ({}), getDisplayMedia: async () => ({}) }
+    }),
+    true
+  );
+
+  const conteudo = fs.readFileSync(new URL('../src/components/GravadorSessao.tsx', import.meta.url), 'utf8');
+  assert.match(conteudo, /suportaCapturaTelaTeleconsulta\(\) \? 'teleconsulta' : 'presencial'/);
+  assert.match(conteudo, /\{audioUrl && \(\s*<p className="text-\[11px\] text-muted-foreground">/);
+  assert.match(conteudo, /modoCaptura === 'teleconsulta' \|\| modoCaptura === 'google_meet'\s*\?\s*' • Modo Teleconsulta Online/);
+});
+

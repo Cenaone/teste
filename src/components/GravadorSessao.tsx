@@ -47,12 +47,34 @@ export type ModoCapturaAudio = 'presencial' | 'teleconsulta' | 'google_meet';
 export type MotorTranscricao = 'local_vosk' | 'ia_gemini';
 type OrigemTranscricao = 'ia_gemini' | 'local_vosk' | 'rascunho_navegador' | null;
 
+export function suportaCapturaTelaTeleconsulta(
+  nav: any = typeof navigator !== 'undefined' ? navigator : undefined
+): boolean {
+  if (!nav) return false;
+  const temGetDisplayMedia = Boolean(
+    nav.mediaDevices && typeof nav.mediaDevices.getDisplayMedia === 'function'
+  );
+  if (!temGetDisplayMedia) return false;
+
+  const ua = String(nav.userAgent || '');
+  const ehMovelOuTablet =
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile|Tablet/i.test(ua) ||
+    Boolean(nav.userAgentData?.mobile) ||
+    (typeof nav.platform === 'string' &&
+      nav.platform === 'MacIntel' &&
+      typeof nav.maxTouchPoints === 'number' &&
+      nav.maxTouchPoints > 1);
+
+  return !ehMovelOuTablet;
+}
+
 export default function GravadorSessao({
   nomePaciente = 'Paciente',
   onInserirTexto,
   textoAtual = '',
   onAudioGravado
 }: GravadorSessaoProps) {
+  const suportaTeleconsultaTela = suportaCapturaTelaTeleconsulta();
   const [motorTranscricao, setMotorTranscricao] = useState<MotorTranscricao>('local_vosk');
   const [estado, setEstado] = useState<EstadoGravador>('ocioso');
   const [tempoSegundos, setTempoSegundos] = useState(0);
@@ -71,7 +93,9 @@ export default function GravadorSessao({
   const [suportaFalaAoVivo, setSuportaFalaAoVivo] = useState(false);
   const [estaOuvindoFala, setEstaOuvindoFala] = useState(false);
   const [statusPermissaoMic, setStatusPermissaoMic] = useState<'concedida' | 'solicitando' | 'negada' | 'desconhecido'>('desconhecido');
-  const [modoCaptura, setModoCaptura] = useState<ModoCapturaAudio>('teleconsulta');
+  const [modoCaptura, setModoCaptura] = useState<ModoCapturaAudio>(() =>
+    suportaCapturaTelaTeleconsulta() ? 'teleconsulta' : 'presencial'
+  );
   const [modalAjudaTeleconsulta, setModalAjudaTeleconsulta] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -842,8 +866,17 @@ export default function GravadorSessao({
   };
 
   // 1. Iniciar Gravação
-  const iniciarGravacao = async () => {
+  const iniciarGravacao = async (modoForcado?: ModoCapturaAudio | React.MouseEvent) => {
     if (['solicitando', 'gravando', 'pausado', 'processando'].includes(estadoRef.current)) return;
+
+    const podeCapturarTela = suportaCapturaTelaTeleconsulta();
+    let modoEfetivo: ModoCapturaAudio = typeof modoForcado === 'string' ? modoForcado : modoCaptura;
+    if ((modoEfetivo === 'teleconsulta' || modoEfetivo === 'google_meet') && !podeCapturarTela) {
+      // Em tablets e celulares (Chrome/Safari móvel), getDisplayMedia não existe: usa automaticamente o microfone do dispositivo
+      modoEfetivo = 'presencial';
+      setModoCaptura('presencial');
+    }
+
     const tentativa = ++tentativaMicRef.current;
     estadoRef.current = 'solicitando';
     setEstado('solicitando');
@@ -861,9 +894,18 @@ export default function GravadorSessao({
     setAudioBlob(null);
 
     let limitePermissao: ReturnType<typeof setTimeout> | undefined;
+    let micAutorizado = false;
     try {
-      if (!window.isSecureContext) throw new Error('Abra o sistema pelo endereço HTTPS para usar o microfone.');
-      if (typeof MediaRecorder === 'undefined') throw new Error('Este navegador não suporta gravação de áudio. Abra o sistema em um navegador atualizado.');
+      if (!window.isSecureContext) {
+        const errCtx = new Error('Abra o sistema pelo endereço HTTPS para usar o microfone.');
+        (errCtx as any).mensagemDireta = true;
+        throw errCtx;
+      }
+      if (typeof MediaRecorder === 'undefined') {
+        const errMR = new Error('Este navegador não suporta gravação de áudio. Atualize o Chrome ou use a opção "Importar Áudio Externo".');
+        (errMR as any).mensagemDireta = true;
+        throw errMR;
+      }
       const pedido = obterMediaStream().then(stream => {
         if (tentativa !== tentativaMicRef.current) {
           stream.getTracks().forEach(track => track.stop());
@@ -882,15 +924,18 @@ export default function GravadorSessao({
       ]);
       clearTimeout(limitePermissao);
       micStreamRef.current = micStream;
+      micAutorizado = true;
       setStatusPermissaoMic('concedida');
 
       let stream: MediaStream = micStream;
 
       // Se o modo selecionado for Teleconsulta Online (Meet, Zoom, WhatsApp Web, Teams, etc.), captura a chamada com áudio
-      if (modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet') {
+      if (modoEfetivo === 'teleconsulta' || modoEfetivo === 'google_meet') {
         const nav = navigator as any;
         if (!nav.mediaDevices || typeof nav.mediaDevices.getDisplayMedia !== 'function') {
-          throw new Error('A captura de áudio de teleconsulta requer um computador com Google Chrome, Microsoft Edge, Brave ou Firefox.');
+          const errDisp = new Error('A captura de áudio de outra aba/teleconsulta só está disponível em computador (desktop). No tablet ou celular, use o modo "Microfone do Dispositivo" ou "Importar Áudio Externo".');
+          (errDisp as any).mensagemDireta = true;
+          throw errDisp;
         }
 
         let displayStream: MediaStream;
@@ -905,17 +950,22 @@ export default function GravadorSessao({
           });
         } catch (errDisplay: any) {
           micStream.getTracks().forEach(t => t.stop());
-          if (errDisplay?.name === 'NotAllowedError' || errDisplay?.name === 'AbortError') {
-            throw new Error('Seleção da chamada cancelada. Para gravar teleconsultas (Meet, Zoom, WhatsApp Web, Teams), selecione a guia da chamada (ou Tela Inteira) e certifique-se de marcar a caixa "Compartilhar áudio".');
-          }
-          throw new Error(`Falha ao selecionar a chamada online: ${errDisplay?.message || 'Permissão negada'}`);
+          const errSel = new Error(
+            errDisplay?.name === 'NotAllowedError' || errDisplay?.name === 'AbortError'
+              ? 'Seleção da chamada cancelada. Para gravar teleconsultas (Meet, Zoom, WhatsApp Web, Teams), selecione a guia da chamada (ou Tela Inteira) e certifique-se de marcar a caixa "Compartilhar áudio".'
+              : `Falha ao selecionar a chamada online: ${errDisplay?.message || 'Permissão negada'}`
+          );
+          (errSel as any).mensagemDireta = true;
+          throw errSel;
         }
 
         const callAudioTracks = displayStream.getAudioTracks();
         if (callAudioTracks.length === 0) {
           displayStream.getTracks().forEach(t => t.stop());
           micStream.getTracks().forEach(t => t.stop());
-          throw new Error('A guia ou tela da reunião foi selecionada, mas a caixa "Compartilhar áudio da guia" (ou áudio do sistema) NÃO foi marcada no diálogo do navegador. Clique em Gravar novamente e lembre-se de marcar a caixinha de áudio.');
+          const errSemAudio = new Error('A guia ou tela da reunião foi selecionada, mas a caixa "Compartilhar áudio da guia" (ou áudio do sistema) NÃO foi marcada no diálogo do navegador. Clique em Gravar novamente e lembre-se de marcar a caixinha de áudio.');
+          (errSemAudio as any).mensagemDireta = true;
+          throw errSemAudio;
         }
 
         displayStreamRef.current = displayStream;
@@ -924,6 +974,9 @@ export default function GravadorSessao({
         const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtxClass) {
           const audioCtx = new AudioCtxClass();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
           audioContextRef.current = audioCtx;
           const destination = audioCtx.createMediaStreamDestination();
 
@@ -961,10 +1014,13 @@ export default function GravadorSessao({
           ]);
         }
       } else if (motorTranscricaoRef.current === 'local_vosk') {
-        // Modo Presencial com Motor Local (Vosk): conecta microfone ao ScriptProcessor silencioso
+        // Modo Presencial / Microfone do Dispositivo com Motor Local (Vosk): conecta microfone ao ScriptProcessor silencioso
         const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
         if (AudioCtxClass) {
           const audioCtx = new AudioCtxClass();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => {});
+          }
           audioContextRef.current = audioCtx;
           if (typeof audioCtx.createScriptProcessor === 'function') {
             const micSource = audioCtx.createMediaStreamSource(micStream);
@@ -1172,14 +1228,18 @@ export default function GravadorSessao({
     } catch (err: any) {
       console.error('[Microfone Erro]:', err);
       
-      let msg = 'Não foi possível acessar o microfone.';
-      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+      let msg = 'Não foi possível iniciar a gravação.';
+      if (err?.mensagemDireta && err?.message) {
+        msg = err.message;
+      } else if (!micAutorizado && (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError')) {
         setStatusPermissaoMic('negada');
         msg = 'Permissão de microfone bloqueada pelo navegador. Para habilitar: clique no ícone de cadeado/permissões ao lado do endereço do site (URL), selecione "Permitir Microfone" e recarregue. Você também pode importar arquivos de áudio (.mp3, .m4a, .wav) pelo botão abaixo.';
-      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+      } else if (!micAutorizado && (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError')) {
         msg = 'Nenhum microfone foi detectado neste dispositivo. Conecte um fone de ouvido com microfone ou use o botão "Importar Áudio Externo".';
-      } else if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+      } else if (!micAutorizado && (err?.name === 'NotReadableError' || err?.name === 'TrackStartError')) {
         msg = 'O microfone está ocupado por outro aplicativo. Feche outras abas ou programas que utilizam áudio e tente novamente.';
+      } else if (micAutorizado) {
+        msg = `Não foi possível iniciar a gravação (${err?.message || 'erro no gravador do navegador'}). Tente novamente ou use a opção "Importar Áudio Externo".`;
       } else {
         msg = `Acesso ao microfone indisponível (${err?.message || 'Permissão restrita'}). Use a opção "Importar Áudio Externo" para transcrever qualquer gravação de sessão.`;
       }
@@ -1353,9 +1413,9 @@ export default function GravadorSessao({
         className="hidden"
       />
 
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-border/60 pb-3">
-        <div className="flex items-center gap-2.5">
-          <div className={`p-2.5 rounded-xl transition-all ${
+      <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-3 border-b border-border/60 pb-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className={`p-2.5 rounded-xl transition-all shrink-0 ${
             estado === 'gravando'
               ? 'bg-rose-500/20 text-rose-500 animate-pulse ring-2 ring-rose-500/30'
               : estado === 'pausado'
@@ -1368,8 +1428,8 @@ export default function GravadorSessao({
           }`}>
             <Mic className="size-5" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <h4 className="text-sm font-bold text-foreground">
                 Gravação de Áudio & Transcrição da Sessão
               </h4>
@@ -1379,16 +1439,20 @@ export default function GravadorSessao({
                   Voz Ativa
                 </span>
               )}
-              {estado === 'gravando' && modoCaptura === 'google_meet' && (
+              {estado === 'gravando' && (modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet') && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-500/15 text-sky-600 dark:text-sky-400">
                   <Video className="size-3" />
-                  Google Meet Ativo
+                  Teleconsulta Ativa
                 </span>
               )}
             </div>
             <p className="text-xs text-muted-foreground">
               Atendimento com: <strong className="text-foreground">{nomePaciente}</strong>
-              {modoCaptura === 'google_meet' ? ' • Modo Teleconsulta (Google Meet + Microfone)' : ' • Modo Presencial (Microfone)'}
+              {modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet'
+                ? ' • Modo Teleconsulta Online (Chamada + Microfone)'
+                : suportaTeleconsultaTela
+                ? ' • Modo Presencial (Microfone)'
+                : ' • Modo Microfone do Dispositivo (Tablet/Celular)'}
             </p>
           </div>
         </div>
@@ -1557,9 +1621,11 @@ export default function GravadorSessao({
             <AlertCircle className="size-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
             <div className="space-y-0.5">
               <span className="font-semibold block">{erroMensagem}</span>
-              <p className="text-[11px] text-muted-foreground">
-                O áudio gravado está 100% preservado no player abaixo e pode ser reproduzido ou baixado a qualquer momento.
-              </p>
+              {audioUrl && (
+                <p className="text-[11px] text-muted-foreground">
+                  O áudio gravado está 100% preservado no player abaixo e pode ser reproduzido ou baixado a qualquer momento.
+                </p>
+              )}
             </div>
           </div>
 
@@ -1618,9 +1684,9 @@ export default function GravadorSessao({
       )}
 
       {/* Seletor de Modo de Atendimento: Presencial vs Teleconsulta Online (Meet, Zoom, WhatsApp, Teams, etc.) */}
-      {estado === 'ocioso' && (
+      {(estado === 'ocioso' || (estado === 'falha' && !audioBlob)) && (
         <div className="p-3.5 rounded-xl bg-card border border-border/80 space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
               <Volume2 className="size-3.5 text-primary" />
               Modo de Atendimento & Captação de Áudio
@@ -1639,38 +1705,57 @@ export default function GravadorSessao({
             {/* Opção Teleconsulta Online (Google Meet, Zoom, WhatsApp Web, Teams, etc.) */}
             <button
               type="button"
-              onClick={() => setModoCaptura('teleconsulta')}
-              className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-3 ${
-                modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet'
-                  ? 'border-primary bg-primary/5 ring-1 ring-primary/30'
-                  : 'border-border/60 hover:bg-muted/40'
+              disabled={!suportaTeleconsultaTela}
+              onClick={() => {
+                if (suportaTeleconsultaTela) setModoCaptura('teleconsulta');
+              }}
+              className={`p-3 rounded-xl border text-left transition-all flex items-start gap-3 ${
+                !suportaTeleconsultaTela
+                  ? 'border-border/50 bg-muted/30 opacity-75 cursor-not-allowed'
+                  : modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet'
+                  ? 'border-primary bg-primary/5 ring-1 ring-primary/30 cursor-pointer'
+                  : 'border-border/60 hover:bg-muted/40 cursor-pointer'
               }`}
             >
               <div className={`p-2 rounded-lg shrink-0 mt-0.5 ${
-                modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
+                suportaTeleconsultaTela && (modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet')
+                  ? 'bg-primary text-primary-foreground'
+                  : 'bg-muted text-muted-foreground'
               }`}>
                 <Video className="size-4" />
               </div>
               <div className="space-y-1">
                 <div className="text-xs font-bold text-foreground flex items-center gap-1.5 flex-wrap">
                   <span>Teleconsulta Online</span>
-                  <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-primary/20 text-primary">
-                    Misto (Terapeuta + Paciente)
-                  </span>
+                  {suportaTeleconsultaTela ? (
+                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-primary/20 text-primary">
+                      Misto (Terapeuta + Paciente)
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                      Somente Computador
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-muted-foreground leading-snug">
-                  Mixa a sua voz (microfone) <strong>e o áudio do paciente vindo da chamada</strong> (Google Meet, Zoom, WhatsApp Web, Teams, etc.), funcionando perfeitamente com fones!
+                  {suportaTeleconsultaTela ? (
+                    <>Mixa a sua voz (microfone) <strong>e o áudio do paciente vindo da chamada</strong> (Google Meet, Zoom, WhatsApp Web, Teams, etc.), funcionando perfeitamente com fones!</>
+                  ) : (
+                    <>O navegador em tablets e celulares não libera captura de áudio interno de outras abas. Neste dispositivo, use o modo <strong>Microfone do Dispositivo</strong> ao lado (funciona em atendimento presencial ou teleconsulta no viva-voz).</>
+                  )}
                 </p>
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Google Meet</span>
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Zoom</span>
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">WhatsApp Web</span>
-                  <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Teams</span>
-                </div>
+                {suportaTeleconsultaTela && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Google Meet</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Zoom</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">WhatsApp Web</span>
+                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Teams</span>
+                  </div>
+                )}
               </div>
             </button>
 
-            {/* Opção Presencial */}
+            {/* Opção Presencial / Microfone do Dispositivo */}
             <button
               type="button"
               onClick={() => setModoCaptura('presencial')}
@@ -1686,11 +1771,18 @@ export default function GravadorSessao({
                 <Mic className="size-4" />
               </div>
               <div className="space-y-1">
-                <div className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                  <span>Presencial no Consultório</span>
+                <div className="text-xs font-bold text-foreground flex items-center gap-1.5 flex-wrap">
+                  <span>{suportaTeleconsultaTela ? 'Presencial no Consultório' : 'Microfone do Dispositivo (Tablet/Celular)'}</span>
+                  {!suportaTeleconsultaTela && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      Compatível
+                    </span>
+                  )}
                 </div>
                 <p className="text-[11px] text-muted-foreground leading-snug">
-                  Grava exclusivamente pelo microfone local. Indicado quando psicólogo e paciente estão presencialmente na mesma sala de atendimento.
+                  {suportaTeleconsultaTela
+                    ? 'Grava exclusivamente pelo microfone local. Indicado quando psicólogo e paciente estão presencialmente na mesma sala de atendimento.'
+                    : 'Grava diretamente pelo microfone do tablet ou celular. Ideal para sessões presenciais ou teleconsultas com áudio ambiente (viva-voz).'}
                 </p>
                 <div className="pt-0.5">
                   <span className="text-[9px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-medium">Microfone Ambiente</span>
@@ -1700,7 +1792,7 @@ export default function GravadorSessao({
           </div>
 
           {/* Dica rápida quando modo Teleconsulta está ativo */}
-          {(modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet') && (
+          {suportaTeleconsultaTela && (modoCaptura === 'teleconsulta' || modoCaptura === 'google_meet') && (
             <div className="p-2.5 rounded-lg bg-sky-500/10 border border-sky-500/20 text-sky-950 dark:text-sky-200 text-xs flex items-start gap-2 leading-relaxed">
               <Info className="size-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
               <div className="text-[11px] space-y-0.5">
@@ -1766,7 +1858,7 @@ export default function GravadorSessao({
               ) : (
                 <>
                   <Mic className="size-4" />
-                  <span>Gravar Sessão Presencial & Transcrever</span>
+                  <span>{suportaTeleconsultaTela ? 'Gravar Sessão Presencial & Transcrever' : 'Gravar Sessão (Microfone) & Transcrever'}</span>
                 </>
               )}
             </button>
@@ -1841,6 +1933,17 @@ export default function GravadorSessao({
 
         {(estado === 'concluido' || estado === 'falha') && (
           <div className="flex flex-wrap items-center gap-2">
+            {estado === 'falha' && !audioBlob && (
+              <button
+                type="button"
+                onClick={() => iniciarGravacao()}
+                className="px-4 py-2 rounded-xl gradient-emerald text-primary-foreground text-xs font-bold shadow-sm hover:opacity-95 transition-all flex items-center gap-1.5 cursor-pointer"
+              >
+                <Mic className="size-3.5" />
+                <span>Tentar Gravar Novamente</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={descartarGravacao}
